@@ -253,6 +253,20 @@ function render() {
       ctx.fillStyle = b.faction === 'player' ? CONFIG.commandCenterColor : CONFIG.enemyColor;
       ctx.fillRect(b.x - b.radius, b.y - b.radius, b.radius * 2, b.radius * 2);
     } else if (b.type === 'factory') {
+      // draw connection line to nearest resource in range
+      const res = state.buildings.find(
+        r => r.type === 'resource' && r.amount > 0 && dist(r, b) <= CONFIG.factoryHarvestRange
+      );
+      if (res) {
+        ctx.strokeStyle = CONFIG.factoryColor;
+        ctx.lineWidth = 3;
+        ctx.globalAlpha = 0.6;
+        ctx.beginPath();
+        ctx.moveTo(b.x, b.y);
+        ctx.lineTo(res.x, res.y);
+        ctx.stroke();
+        ctx.globalAlpha = 1;
+      }
       ctx.fillStyle = CONFIG.factoryColor;
       ctx.beginPath();
       ctx.moveTo(b.x, b.y - b.radius);
@@ -316,8 +330,10 @@ function loop(now) {
 
 // ---------- Start ----------
 setup();
-// Create the player's initial factory + barracks automatically (for testing)
-const pFactory = createBuilding('factory', 350, 450);
+
+// Factory MUST be on or right next to a resource.
+// For now we place it exactly on the player's starting resource.
+const pFactory = createBuilding('factory', state.playerResource.x, state.playerResource.y);
 pFactory.faction = 'player';
 state.playerFactory = pFactory;
 
