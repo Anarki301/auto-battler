@@ -1,7 +1,7 @@
 // ============================================================
-// AUTO BATTLER - Prototype (Step 2)
-// Adds: enemy bot (simple AI) that builds Factory + Barracks
-// and spawns units. Now you can see real combat.
+// AUTO BATTLER - Prototype (Step 2.5)
+// Adds: faster combat, units attack enemy Command Center
+// when no enemy units nearby, victory/defeat condition.
 // ============================================================
 
 const canvas = document.getElementById('gameCanvas');
@@ -39,13 +39,13 @@ const CONFIG = {
   barracksCost: 300,
   unitCost: 50,
 
-  // Unit
-  unitSpawnInterval: 2.0,
-  unitSpeed: 60,
-  unitBaseHp: 100,
-  unitBaseDamage: 10,
+  // Unit (faster combat)
+  unitSpawnInterval: 1.2,
+  unitSpeed: 90,
+  unitBaseHp: 80,
+  unitBaseDamage: 15,
   unitAttackRange: 30,
-  unitAttackCooldown: 0.8,
+  unitAttackCooldown: 0.5,
   unitGrowPerKill: 1.15,
   unitMaxSize: 60,
   unitBaseRadius: 12,
@@ -59,8 +59,8 @@ const CONFIG = {
 const state = {
   time: 0,
   resource: 0,
-  energy: 0,          // player energy
-  enemyEnergy: 200,   // bot energy
+  energy: 0,
+  enemyEnergy: 200,
   buildings: [],
   units: [],
   lastSpawn: 0,
@@ -74,6 +74,8 @@ const state = {
   enemyResource: null,
   powerLinks: [],
   poweredBuildings: new Set(),
+  gameOver: false,
+  winner: null,
 };
 
 // ---------- Helpers ----------
@@ -91,8 +93,8 @@ function clamp(v, min, max) {
 function createBuilding(type, x, y, faction = 'player') {
   const b = {
     type, x, y, faction,
-    hp: 500,
-    maxHp: 500,
+    hp: type === 'commandCenter' ? 800 : 500,
+    maxHp: type === 'commandCenter' ? 800 : 500,
     radius: type === 'commandCenter' ? 40 : 25,
     battery: CONFIG.batteryCapacity,
     onGrid: false,
@@ -168,34 +170,31 @@ function updatePowerNetwork() {
 
 // ---------- Setup ----------
 function setup() {
-  // Player side
   state.playerCC = createBuilding('commandCenter', 300, 300, 'player');
   const playerRes = createResource(450, 350, CONFIG.resourceMaxAmount);
   state.playerResource = playerRes;
-
   state.playerFactory = createBuilding('factory', playerRes.x, playerRes.y, 'player');
   state.playerBarracks = createBuilding('barracks', 500, 300, 'player');
 
-  // Enemy side
   state.enemyCC = createBuilding('commandCenter', 1700, 1700, 'enemy');
   const enemyRes = createResource(1550, 1650, CONFIG.resourceMaxAmount);
   state.enemyResource = enemyRes;
-
   state.enemyFactory = createBuilding('factory', enemyRes.x, enemyRes.y, 'enemy');
   state.enemyBarracks = createBuilding('barracks', 1500, 1700, 'enemy');
 
-  // Center resource (contested)
   createResource(CONFIG.centerPoint.x, CONFIG.centerPoint.y, CONFIG.resourceMaxAmount);
 }
 
 // ---------- Update loop ----------
 function update(dt) {
+  if (state.gameOver) return;
+
   state.time += dt;
 
-  // 0. Recompute power network
+  // 0. Power network
   updatePowerNetwork();
 
-  // 1. Factories harvest (both factions)
+  // 1. Factories harvest
   for (const factory of state.buildings.filter(b => b.type === 'factory')) {
     const res = state.buildings.find(
       b => b.type === 'resource' && b.amount > 0 && dist(b, factory) < CONFIG.factoryHarvestRange
@@ -220,7 +219,7 @@ function update(dt) {
     }
   }
 
-  // 2. Barracks spawn units (both factions)
+  // 2. Barracks spawn
   for (const barracks of state.buildings.filter(b => b.type === 'barracks')) {
     const isPlayer = barracks.faction === 'player';
     const pool = isPlayer ? 'energy' : 'enemyEnergy';
@@ -243,32 +242,53 @@ function update(dt) {
     }
   }
 
-  // 3. Units: move toward center, then fight
+  // 3. Units: fight enemy units, otherwise attack enemy Command Center
   for (const u of state.units) {
     if (u.hp <= 0) continue;
 
-    let target = null;
-    let bestDist = Infinity;
+    // Find nearest enemy unit
+    let unitTarget = null;
+    let bestUnitDist = Infinity;
     for (const o of state.units) {
       if (o === u || o.hp <= 0 || o.faction === u.faction) continue;
       const d = dist(u, o);
-      if (d < bestDist) {
-        bestDist = d;
-        target = o;
+      if (d < bestUnitDist) {
+        bestUnitDist = d;
+        unitTarget = o;
       }
     }
 
-    if (target && bestDist <= CONFIG.unitAttackRange) {
+    // Enemy Command Center
+    const enemyCC = u.faction === 'player' ? state.enemyCC : state.playerCC;
+    const ccAlive = enemyCC && enemyCC.hp > 0;
+    const ccDist = ccAlive ? dist(u, enemyCC) : Infinity;
+
+    // Priority: if enemy unit is within attack range -> attack it.
+    // Otherwise, if enemy CC exists and no enemy unit is "close", go for CC.
+    if (unitTarget && bestUnitDist <= CONFIG.unitAttackRange) {
       u.attackCooldown -= dt;
       if (u.attackCooldown <= 0) {
-        target.hp -= u.damage;
+        unitTarget.hp -= u.damage;
         u.attackCooldown = CONFIG.unitAttackCooldown;
-        if (target.hp <= 0) {
-          growUnit(u);
-        }
+        if (unitTarget.hp <= 0) growUnit(u);
+      }
+    } else if (ccAlive && ccDist <= CONFIG.unitAttackRange + enemyCC.radius) {
+      // Attack the Command Center
+      u.attackCooldown -= dt;
+      if (u.attackCooldown <= 0) {
+        enemyCC.hp -= u.damage;
+        u.attackCooldown = CONFIG.unitAttackCooldown;
       }
     } else {
-      const goal = target || CONFIG.centerPoint;
+      // Move toward target: prefer enemy unit if reasonably close, else CC
+      let goal;
+      if (unitTarget && bestUnitDist < 300) {
+        goal = unitTarget;
+      } else if (ccAlive) {
+        goal = enemyCC;
+      } else {
+        goal = CONFIG.centerPoint;
+      }
       const dx = goal.x - u.x;
       const dy = goal.y - u.y;
       const d = Math.sqrt(dx * dx + dy * dy) || 1;
@@ -277,7 +297,17 @@ function update(dt) {
     }
   }
 
+  // 4. Remove dead units
   state.units = state.units.filter(u => u.hp > 0);
+
+  // 5. Check victory/defeat
+  if (state.enemyCC.hp <= 0) {
+    state.gameOver = true;
+    state.winner = 'player';
+  } else if (state.playerCC.hp <= 0) {
+    state.gameOver = true;
+    state.winner = 'enemy';
+  }
 }
 
 // ---------- Rendering ----------
@@ -321,11 +351,14 @@ function render() {
       ctx.globalAlpha = 1;
 
     } else if (b.type === 'commandCenter') {
+      if (b.hp <= 0) continue;
       ctx.fillStyle = b.faction === 'player' ? CONFIG.commandCenterColor : CONFIG.enemyColor;
       ctx.fillRect(b.x - b.radius, b.y - b.radius, b.radius * 2, b.radius * 2);
       drawGridDot(b);
+      drawHpBar(b);
 
     } else if (b.type === 'factory') {
+      if (b.hp <= 0) continue;
       ctx.fillStyle = CONFIG.factoryColor;
       ctx.beginPath();
       ctx.moveTo(b.x, b.y - b.radius);
@@ -336,6 +369,7 @@ function render() {
       drawGridDot(b);
 
     } else if (b.type === 'barracks') {
+      if (b.hp <= 0) continue;
       ctx.fillStyle = CONFIG.barracksColor;
       ctx.beginPath();
       ctx.moveTo(b.x, b.y - b.radius);
@@ -371,9 +405,13 @@ function render() {
   const playerUnits = state.units.filter(u => u.faction === 'player').length;
   const enemyUnits = state.units.filter(u => u.faction === 'enemy').length;
   const totalKills = state.units.reduce((s, u) => s + u.kills, 0);
-  statusEl.textContent =
+  let line =
     `Energy: ${Math.floor(state.energy)} | Enemy Energy: ${Math.floor(state.enemyEnergy)} | ` +
-    `Units: ${playerUnits} vs ${enemyUnits} | Kills: ${totalKills} | On Grid: ${state.poweredBuildings.size}`;
+    `Units: ${playerUnits} vs ${enemyUnits} | Kills: ${totalKills}`;
+  if (state.gameOver) {
+    line += state.winner === 'player' ? ' | *** VICTORY ***' : ' | *** DEFEAT ***';
+  }
+  statusEl.textContent = line;
 }
 
 function drawGridDot(b) {
@@ -391,6 +429,16 @@ function drawBatteryBar(b) {
   ctx.fillRect(b.x - 15, b.y + b.radius + 6, 30, 4);
   ctx.fillStyle = '#ffeb3b';
   ctx.fillRect(b.x - 15, b.y + b.radius + 6, 30 * ratio, 4);
+}
+
+function drawHpBar(b) {
+  const barW = b.radius * 2;
+  const barH = 6;
+  const ratio = clamp(b.hp / b.maxHp, 0, 1);
+  ctx.fillStyle = 'rgba(0,0,0,0.6)';
+  ctx.fillRect(b.x - barW / 2, b.y - b.radius - 20, barW, barH);
+  ctx.fillStyle = ratio > 0.5 ? '#66bb6a' : ratio > 0.25 ? '#ffa726' : '#ef5350';
+  ctx.fillRect(b.x - barW / 2, b.y - b.radius - 20, barW * ratio, barH);
 }
 
 // ---------- Resize ----------
