@@ -1,7 +1,7 @@
 // ============================================================
-// AUTO BATTLER - Prototype (Step 1.5)
-// Adds: power network (Factory = source, others = consumers),
-// battery backup for unconnected buildings, visible power lines.
+// AUTO BATTLER - Prototype (Step 2)
+// Adds: enemy bot (simple AI) that builds Factory + Barracks
+// and spawns units. Now you can see real combat.
 // ============================================================
 
 const canvas = document.getElementById('gameCanvas');
@@ -29,10 +29,10 @@ const CONFIG = {
   commandCenterEnergyMax: 1000,
 
   // Power network
-  powerRange: 400,              // max distance for a power link
-  unconnectedEfficiency: 0.3,   // 30% speed when not on grid
-  batteryCapacity: 100,         // each building's backup battery
-  factoryLossRate: 0.5,         // 50% energy lost when factory not on grid
+  powerRange: 400,
+  unconnectedEfficiency: 0.3,
+  batteryCapacity: 100,
+  factoryLossRate: 0.5,
 
   // Building costs
   factoryCost: 200,
@@ -59,14 +59,20 @@ const CONFIG = {
 const state = {
   time: 0,
   resource: 0,
-  energy: 0,
+  energy: 0,          // player energy
+  enemyEnergy: 200,   // bot energy
   buildings: [],
   units: [],
   lastSpawn: 0,
+  lastEnemySpawn: 0,
   playerCC: null,
   playerFactory: null,
   playerBarracks: null,
-  powerLinks: [],       // [{a, b}] pairs of connected buildings
+  enemyCC: null,
+  enemyFactory: null,
+  enemyBarracks: null,
+  enemyResource: null,
+  powerLinks: [],
   poweredBuildings: new Set(),
 };
 
@@ -82,11 +88,9 @@ function clamp(v, min, max) {
 }
 
 // ---------- Buildings ----------
-function createBuilding(type, x, y) {
+function createBuilding(type, x, y, faction = 'player') {
   const b = {
-    type,
-    x,
-    y,
+    type, x, y, faction,
     hp: 500,
     maxHp: 500,
     radius: type === 'commandCenter' ? 40 : 25,
@@ -99,11 +103,8 @@ function createBuilding(type, x, y) {
 
 function createResource(x, y, amount) {
   const r = {
-    type: 'resource',
-    x,
-    y,
-    amount,
-    maxAmount: amount,
+    type: 'resource', x, y,
+    amount, maxAmount: amount,
     radius: 30,
   };
   state.buildings.push(r);
@@ -136,17 +137,14 @@ function growUnit(unit) {
 }
 
 // ---------- Power network ----------
-// Factory = energy source. BFS from factories through buildings within powerRange.
 function updatePowerNetwork() {
   const factories = state.buildings.filter(b => b.type === 'factory');
   const buildingNodes = state.buildings.filter(b => b.type !== 'resource');
 
-  // Reset
   for (const b of buildingNodes) b.onGrid = false;
   state.powerLinks = [];
   state.poweredBuildings = new Set();
 
-  // BFS from each factory
   const queue = [...factories];
   for (const f of factories) {
     f.onGrid = true;
@@ -170,18 +168,24 @@ function updatePowerNetwork() {
 
 // ---------- Setup ----------
 function setup() {
-  state.playerCC = createBuilding('commandCenter', 300, 300);
-  state.playerCC.faction = 'player';
-
+  // Player side
+  state.playerCC = createBuilding('commandCenter', 300, 300, 'player');
   const playerRes = createResource(450, 350, CONFIG.resourceMaxAmount);
-
-  const enemyCC = createBuilding('commandCenter', 1700, 1700);
-  enemyCC.faction = 'enemy';
-
-  createResource(1550, 1650, CONFIG.resourceMaxAmount);
-  createResource(CONFIG.centerPoint.x, CONFIG.centerPoint.y, CONFIG.resourceMaxAmount);
-
   state.playerResource = playerRes;
+
+  state.playerFactory = createBuilding('factory', playerRes.x, playerRes.y, 'player');
+  state.playerBarracks = createBuilding('barracks', 500, 300, 'player');
+
+  // Enemy side
+  state.enemyCC = createBuilding('commandCenter', 1700, 1700, 'enemy');
+  const enemyRes = createResource(1550, 1650, CONFIG.resourceMaxAmount);
+  state.enemyResource = enemyRes;
+
+  state.enemyFactory = createBuilding('factory', enemyRes.x, enemyRes.y, 'enemy');
+  state.enemyBarracks = createBuilding('barracks', 1500, 1700, 'enemy');
+
+  // Center resource (contested)
+  createResource(CONFIG.centerPoint.x, CONFIG.centerPoint.y, CONFIG.resourceMaxAmount);
 }
 
 // ---------- Update loop ----------
@@ -191,8 +195,8 @@ function update(dt) {
   // 0. Recompute power network
   updatePowerNetwork();
 
-  // 1. Factory harvests resource -> energy
-  for (const factory of state.buildings.filter(b => b.type === 'factory' && b.faction === 'player')) {
+  // 1. Factories harvest (both factions)
+  for (const factory of state.buildings.filter(b => b.type === 'factory')) {
     const res = state.buildings.find(
       b => b.type === 'resource' && b.amount > 0 && dist(b, factory) < CONFIG.factoryHarvestRange
     );
@@ -200,40 +204,42 @@ function update(dt) {
       const amount = Math.min(res.amount, CONFIG.factoryHarvestRate * dt);
       res.amount -= amount;
 
-      // If factory is on grid -> full energy to pool.
-      // If not -> half lost, rest goes to factory's battery, then pool.
+      const isPlayer = factory.faction === 'player';
+      const pool = isPlayer ? 'energy' : 'enemyEnergy';
+      const max = CONFIG.commandCenterEnergyMax;
+
       if (factory.onGrid) {
-        state.energy = Math.min(CONFIG.commandCenterEnergyMax, state.energy + amount);
+        state[pool] = Math.min(max, state[pool] + amount);
       } else {
         const kept = amount * (1 - CONFIG.factoryLossRate);
         const toBattery = Math.min(kept, CONFIG.batteryCapacity - factory.battery);
         factory.battery += toBattery;
         const overflow = kept - toBattery;
-        state.energy = Math.min(CONFIG.commandCenterEnergyMax, state.energy + overflow);
+        state[pool] = Math.min(max, state[pool] + overflow);
       }
     }
   }
 
-  // 2. Barracks spawns units
-  const barracks = state.buildings.find(b => b.type === 'barracks' && b.faction === 'player');
-  if (barracks && state.time - state.lastSpawn > CONFIG.unitSpawnInterval) {
-    const efficiency = barracks.onGrid ? 1 : CONFIG.unconnectedEfficiency;
+  // 2. Barracks spawn units (both factions)
+  for (const barracks of state.buildings.filter(b => b.type === 'barracks')) {
+    const isPlayer = barracks.faction === 'player';
+    const pool = isPlayer ? 'energy' : 'enemyEnergy';
+    const lastKey = isPlayer ? 'lastSpawn' : 'lastEnemySpawn';
 
-    // If not on grid, drain battery
-    if (!barracks.onGrid) {
-      if (barracks.battery <= 0) {
-        // Battery empty -> cannot spawn
-        state.lastSpawn = state.time;
-        return; // skip this spawn cycle
+    if (state.time - state[lastKey] > CONFIG.unitSpawnInterval) {
+      if (!barracks.onGrid) {
+        if (barracks.battery <= 0) {
+          state[lastKey] = state.time;
+          continue;
+        }
+        barracks.battery = Math.max(0, barracks.battery - CONFIG.unitCost * 0.1);
       }
-      barracks.battery = Math.max(0, barracks.battery - CONFIG.unitCost * 0.1);
-    }
 
-    const cost = CONFIG.unitCost;
-    if (state.energy >= cost) {
-      state.energy -= cost;
-      createUnit(barracks.x, barracks.y, 'player');
-      state.lastSpawn = state.time;
+      if (state[pool] >= CONFIG.unitCost) {
+        state[pool] -= CONFIG.unitCost;
+        createUnit(barracks.x, barracks.y, barracks.faction);
+        state[lastKey] = state.time;
+      }
     }
   }
 
@@ -283,18 +289,16 @@ function render() {
   ctx.scale(CONFIG.viewScale, CONFIG.viewScale);
   ctx.translate(-CONFIG.mapSize / 2, -CONFIG.mapSize / 2);
 
-  // Map background
   ctx.fillStyle = '#1a1a2e';
   ctx.fillRect(0, 0, CONFIG.mapSize, CONFIG.mapSize);
 
-  // Center marker
   ctx.strokeStyle = 'rgba(255,255,255,0.2)';
   ctx.lineWidth = 2;
   ctx.beginPath();
   ctx.arc(CONFIG.centerPoint.x, CONFIG.centerPoint.y, CONFIG.centerRadius, 0, Math.PI * 2);
   ctx.stroke();
 
-  // Power lines (drawn BEFORE buildings so they sit underneath)
+  // Power lines
   for (const link of state.powerLinks) {
     ctx.strokeStyle = CONFIG.powerLineColor;
     ctx.lineWidth = 4;
@@ -319,14 +323,7 @@ function render() {
     } else if (b.type === 'commandCenter') {
       ctx.fillStyle = b.faction === 'player' ? CONFIG.commandCenterColor : CONFIG.enemyColor;
       ctx.fillRect(b.x - b.radius, b.y - b.radius, b.radius * 2, b.radius * 2);
-
-      // Grid indicator: small green dot if on grid
-      if (b.onGrid) {
-        ctx.fillStyle = '#66bb6a';
-        ctx.beginPath();
-        ctx.arc(b.x, b.y - b.radius - 10, 4, 0, Math.PI * 2);
-        ctx.fill();
-      }
+      drawGridDot(b);
 
     } else if (b.type === 'factory') {
       ctx.fillStyle = CONFIG.factoryColor;
@@ -336,13 +333,7 @@ function render() {
       ctx.lineTo(b.x - b.radius, b.y + b.radius);
       ctx.closePath();
       ctx.fill();
-
-      if (b.onGrid) {
-        ctx.fillStyle = '#66bb6a';
-        ctx.beginPath();
-        ctx.arc(b.x, b.y - b.radius - 10, 4, 0, Math.PI * 2);
-        ctx.fill();
-      }
+      drawGridDot(b);
 
     } else if (b.type === 'barracks') {
       ctx.fillStyle = CONFIG.barracksColor;
@@ -353,20 +344,8 @@ function render() {
       ctx.lineTo(b.x - b.radius, b.y);
       ctx.closePath();
       ctx.fill();
-
-      if (b.onGrid) {
-        ctx.fillStyle = '#66bb6a';
-        ctx.beginPath();
-        ctx.arc(b.x, b.y - b.radius - 10, 4, 0, Math.PI * 2);
-        ctx.fill();
-      } else {
-        // Battery indicator: small yellow bar under building
-        const ratio = clamp(b.battery / CONFIG.batteryCapacity, 0, 1);
-        ctx.fillStyle = 'rgba(0,0,0,0.6)';
-        ctx.fillRect(b.x - 15, b.y + b.radius + 6, 30, 4);
-        ctx.fillStyle = '#ffeb3b';
-        ctx.fillRect(b.x - 15, b.y + b.radius + 6, 30 * ratio, 4);
-      }
+      drawGridDot(b);
+      if (!b.onGrid) drawBatteryBar(b);
     }
   }
 
@@ -390,9 +369,28 @@ function render() {
 
   // HUD
   const playerUnits = state.units.filter(u => u.faction === 'player').length;
-  const powered = state.poweredBuildings.size;
+  const enemyUnits = state.units.filter(u => u.faction === 'enemy').length;
+  const totalKills = state.units.reduce((s, u) => s + u.kills, 0);
   statusEl.textContent =
-    `Energy: ${Math.floor(state.energy)} | Units: ${playerUnits} | Kills: ${state.units.reduce((s, u) => s + u.kills, 0)} | On Grid: ${powered}`;
+    `Energy: ${Math.floor(state.energy)} | Enemy Energy: ${Math.floor(state.enemyEnergy)} | ` +
+    `Units: ${playerUnits} vs ${enemyUnits} | Kills: ${totalKills} | On Grid: ${state.poweredBuildings.size}`;
+}
+
+function drawGridDot(b) {
+  if (b.onGrid) {
+    ctx.fillStyle = '#66bb6a';
+    ctx.beginPath();
+    ctx.arc(b.x, b.y - b.radius - 10, 4, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+function drawBatteryBar(b) {
+  const ratio = clamp(b.battery / CONFIG.batteryCapacity, 0, 1);
+  ctx.fillStyle = 'rgba(0,0,0,0.6)';
+  ctx.fillRect(b.x - 15, b.y + b.radius + 6, 30, 4);
+  ctx.fillStyle = '#ffeb3b';
+  ctx.fillRect(b.x - 15, b.y + b.radius + 6, 30 * ratio, 4);
 }
 
 // ---------- Resize ----------
@@ -415,15 +413,6 @@ function loop(now) {
 
 // ---------- Start ----------
 setup();
-
-const pFactory = createBuilding('factory', state.playerResource.x, state.playerResource.y);
-pFactory.faction = 'player';
-state.playerFactory = pFactory;
-
-const pBarracks = createBuilding('barracks', 500, 300);
-pBarracks.faction = 'player';
-state.playerBarracks = pBarracks;
-
 state.energy = 200;
 
 requestAnimationFrame(loop);
