@@ -24,7 +24,7 @@ const CONFIG = {
   // Economy
   resourceMaxAmount: 5000,
   factoryHarvestRate: 10,   // resource per second
-  factoryHarvestRange: 250,
+  factoryHarvestRange: 60, // Factory must be on or right next to resource
   commandCenterEnergyMax: 1000,
 
   // Building costs
@@ -133,7 +133,7 @@ function setup() {
   state.playerCC.faction = 'player';
 
   // Resource near player
-  createResource(450, 350, CONFIG.resourceMaxAmount);
+  const playerRes = createResource(450, 350, CONFIG.resourceMaxAmount);
 
   // Enemy Command Center (placeholder for later bot)
   const enemyCC = createBuilding('commandCenter', 1700, 1700);
@@ -144,6 +144,9 @@ function setup() {
 
   // Center resource (contested)
   createResource(CONFIG.centerPoint.x, CONFIG.centerPoint.y, CONFIG.resourceMaxAmount);
+
+  // Store player's resource so we can place factory on it
+  state.playerResource = playerRes;
 }
 
 // ---------- Update loop ----------
