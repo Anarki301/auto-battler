@@ -1,7 +1,7 @@
 // ============================================================
-// AUTO BATTLER - Prototype (Combat Phase 1)
-// Adds: vision range, shared vision per target, auto-explore,
-// avoidance, decay bar, explosions, power lines as targets.
+// AUTO BATTLER - Prototype (Combat Phase 1.1)
+// Fixes: auto-explore (better random target), shared vision
+// with time limit (5s memory), softer avoidance.
 // ============================================================
 
 const canvas = document.getElementById('gameCanvas');
@@ -51,16 +51,22 @@ const CONFIG = {
   unitBaseRadius: 12,
 
   // Combat Phase 1
-  unitVisionRange: 250,          // how far a unit can "see"
-  unitAvoidanceRadius: 1.5,      // multiplier of radius for avoidance
-  healPerKill: 20,               // HP restored on kill
-  decayBarMax: 100,              // fixed decay bar length
-  decayBaseRate: 0.5,            // decay per second at base radius
-  explosionDamageFactor: 0.3,    // damage = radius * factor
-  explosionRadiusFactor: 1.5,    // explosion radius = radius * factor
-  powerLineHp: 50,               // HP of a power line
+  unitVisionRange: 250,
+  unitAvoidanceRadius: 1.5,
+  unitAvoidanceStrength: 0.4,    // softened from 0.8
+  healPerKill: 20,
+  decayBarMax: 100,
+  decayBaseRate: 0.5,
+  explosionDamageFactor: 0.3,
+  explosionRadiusFactor: 1.5,
+  powerLineHp: 50,
+  visionMemoryDuration: 5.0,     // seconds a target stays "known" after last seen
 
-  // Building priority (for units when no enemy units nearby)
+  // Auto-explore
+  exploreMinDistFromCenter: 300,
+  exploreMaxDistFromCenter: 800,
+
+  // Building priority
   buildingPriority: ['barracks', 'factory', 'commandCenter'],
 
   // Combat
@@ -85,9 +91,10 @@ const state = {
   enemyFactory: null,
   enemyBarracks: null,
   enemyResource: null,
-  powerLinks: [],       // [{a, b, hp, maxHp, id}]
+  powerLinks: [],
   poweredBuildings: new Set(),
-  knownTargets: { player: new Set(), enemy: new Set() }, // shared vision per faction
+  // shared vision: Map<target, lastSeenTime>
+  knownTargets: { player: new Map(), enemy: new Map() },
   gameOver: false,
   winner: null,
   nextLinkId: 1,
@@ -143,10 +150,8 @@ function createUnit(x, y, faction) {
     attackCooldown: 0,
     kills: 0,
     target: null,
-    // decay bar only active after first kill
     decayBar: CONFIG.decayBarMax,
     decayActive: false,
-    // exploration
     exploreTarget: null,
   };
   state.units.push(u);
@@ -159,9 +164,7 @@ function growUnit(unit) {
   unit.maxHp = Math.round(unit.maxHp * factor);
   unit.damage = Math.round(unit.damage * factor);
   unit.radius = Math.min(CONFIG.unitMaxSize, unit.radius * factor);
-  // Heal +20 HP (but not above maxHp)
   unit.hp = Math.min(unit.maxHp, unit.hp + CONFIG.healPerKill);
-  // Activate decay bar on first kill
   if (!unit.decayActive) {
     unit.decayActive = true;
     unit.decayBar = CONFIG.decayBarMax;
@@ -169,7 +172,6 @@ function growUnit(unit) {
 }
 
 function killUnit(unit) {
-  // Explosion
   const dmg = unit.radius * CONFIG.explosionDamageFactor;
   const expRadius = unit.radius * CONFIG.explosionRadiusFactor;
   for (const o of state.units) {
@@ -178,7 +180,6 @@ function killUnit(unit) {
       o.hp -= dmg;
     }
   }
-  // Remove from units (done by filter later)
 }
 
 // ---------- Power network ----------
@@ -222,25 +223,20 @@ function isEnemyFaction(faction, other) {
   return faction !== other;
 }
 
-// Get all enemy targets (units, buildings, power links) for a faction
 function getEnemyTargets(faction) {
   const targets = [];
-  // enemy units
   for (const u of state.units) {
     if (u.hp > 0 && isEnemyFaction(faction, u.faction)) {
       targets.push({ kind: 'unit', ref: u, x: u.x, y: u.y, radius: u.radius });
     }
   }
-  // enemy buildings
   for (const b of state.buildings) {
     if (b.type === 'resource') continue;
     if (b.hp <= 0) continue;
     if (!isEnemyFaction(faction, b.faction)) continue;
     targets.push({ kind: 'building', ref: b, x: b.x, y: b.y, radius: b.radius, type: b.type });
   }
-  // enemy power links
   for (const link of state.powerLinks) {
-    // link connects two buildings; it's enemy if either endpoint is enemy
     if (isEnemyFaction(faction, link.a.faction) || isEnemyFaction(faction, link.b.faction)) {
       const mid = midpoint(link.a, link.b);
       targets.push({ kind: 'link', ref: link, x: mid.x, y: mid.y, radius: 5 });
@@ -249,37 +245,44 @@ function getEnemyTargets(faction) {
   return targets;
 }
 
-// Shared vision: a unit sees targets within vision range; add to faction's knownTargets
+// Shared vision with time limit
 function updateVision() {
   for (const faction of ['player', 'enemy']) {
     const factionUnits = state.units.filter(u => u.faction === faction && u.hp > 0);
     const targets = getEnemyTargets(faction);
+    const known = state.knownTargets[faction];
+
+    // Mark all currently visible targets with current time
     for (const u of factionUnits) {
       for (const t of targets) {
         if (dist(u, t) <= CONFIG.unitVisionRange) {
-          state.knownTargets[faction].add(t.ref);
+          known.set(t.ref, state.time);
         }
       }
     }
-    // Remove known targets that no longer exist
-    for (const ref of Array.from(state.knownTargets[faction])) {
-      if (ref.hp !== undefined && ref.hp <= 0) {
-        state.knownTargets[faction].delete(ref);
+
+    // Remove targets that haven't been seen for too long, or are dead
+    for (const [ref, lastSeen] of Array.from(known.entries())) {
+      if (state.time - lastSeen > CONFIG.visionMemoryDuration) {
+        known.delete(ref);
+        continue;
       }
-      if (ref.kind === 'link' && !state.powerLinks.includes(ref)) {
-        state.knownTargets[faction].delete(ref);
+      if (ref.hp !== undefined && ref.hp <= 0) {
+        known.delete(ref);
+      }
+      if (ref.hp !== undefined && ref.maxHp === undefined) {
+        // link (no maxHp on link? we set hp/maxHp on links too, so this is fallback)
       }
     }
   }
 }
 
-// Find the best target for a unit
-// Priority: enemy units in vision -> links -> barracks -> factory -> commandCenter
+// Find best target for a unit
 function findTargetForUnit(unit) {
   const faction = unit.faction;
   const known = state.knownTargets[faction];
 
-  // 1. Enemy unit in vision range (closest)
+  // 1. Enemy unit in known set (closest)
   let bestUnit = null, bestUnitDist = Infinity;
   for (const o of state.units) {
     if (o.hp <= 0 || o.faction === faction) continue;
@@ -328,6 +331,16 @@ function findTargetForUnit(unit) {
   return null;
 }
 
+// Pick an auto-explore target: random point in a ring around map center
+function pickExploreTarget() {
+  const angle = Math.random() * Math.PI * 2;
+  const r = CONFIG.exploreMinDistFromCenter +
+            Math.random() * (CONFIG.exploreMaxDistFromCenter - CONFIG.exploreMinDistFromCenter);
+  const x = clamp(CONFIG.centerPoint.x + Math.cos(angle) * r, 0, CONFIG.mapSize);
+  const y = clamp(CONFIG.centerPoint.y + Math.sin(angle) * r, 0, CONFIG.mapSize);
+  return { x, y };
+}
+
 // ---------- Setup ----------
 function setup() {
   state.playerCC = createBuilding('commandCenter', 300, 300, 'player');
@@ -351,10 +364,9 @@ function update(dt) {
 
   state.time += dt;
 
-  // 0. Power network
   updatePowerNetwork();
 
-  // 1. Factories harvest
+  // Factories harvest
   for (const factory of state.buildings.filter(b => b.type === 'factory' && b.hp > 0)) {
     const res = state.buildings.find(
       b => b.type === 'resource' && b.amount > 0 && dist(b, factory) < CONFIG.factoryHarvestRange
@@ -379,7 +391,7 @@ function update(dt) {
     }
   }
 
-  // 2. Barracks spawn
+  // Barracks spawn
   for (const barracks of state.buildings.filter(b => b.type === 'barracks' && b.hp > 0)) {
     const isPlayer = barracks.faction === 'player';
     const pool = isPlayer ? 'energy' : 'enemyEnergy';
@@ -402,26 +414,24 @@ function update(dt) {
     }
   }
 
-  // 3. Vision update (shared vision)
   updateVision();
 
-  // 4. Units: decay, targeting, movement, attack
+  // Units
   for (const u of state.units) {
     if (u.hp <= 0) continue;
 
-    // 4a. Decay
+    // Decay
     if (u.decayActive) {
       const scale = u.radius / CONFIG.unitBaseRadius;
       const rate = CONFIG.decayBaseRate * scale;
       u.decayBar -= rate * dt;
       if (u.decayBar <= 0) {
-        u.hp = 0; // dies of decay
+        u.hp = 0;
         killUnit(u);
         continue;
       }
     }
 
-    // 4b. Find target
     const targetInfo = findTargetForUnit(u);
     let goal = null;
     let targetRef = null;
@@ -441,30 +451,24 @@ function update(dt) {
       if (dToCenter > 50) {
         goal = CONFIG.centerPoint;
       } else {
-        // auto-explore: pick random point on map
         if (!u.exploreTarget || dist(u, u.exploreTarget) < 20) {
-          u.exploreTarget = {
-            x: Math.random() * CONFIG.mapSize,
-            y: Math.random() * CONFIG.mapSize,
-          };
+          u.exploreTarget = pickExploreTarget();
         }
         goal = u.exploreTarget;
       }
     }
 
-    // 4c. Attack or move
+    // Attack or move
     if (targetRef && targetKind !== 'link') {
       const tDist = dist(u, targetRef);
       const attackDist = CONFIG.unitAttackRange + (targetRef.radius || 0);
       if (tDist <= attackDist) {
-        // Attack
         u.attackCooldown -= dt;
         if (u.attackCooldown <= 0) {
           targetRef.hp -= u.damage;
           u.attackCooldown = CONFIG.unitAttackCooldown;
-          if (targetRef.hp <= 0) {
-            if (targetKind === 'unit') growUnit(u);
-            // building destroyed: no grow (for now)
+          if (targetRef.hp <= 0 && targetKind === 'unit') {
+            growUnit(u);
           }
         }
         continue;
@@ -477,7 +481,6 @@ function update(dt) {
           targetRef.hp -= u.damage;
           u.attackCooldown = CONFIG.unitAttackCooldown;
           if (targetRef.hp <= 0) {
-            // remove link
             const idx = state.powerLinks.indexOf(targetRef);
             if (idx >= 0) state.powerLinks.splice(idx, 1);
           }
@@ -486,7 +489,7 @@ function update(dt) {
       }
     }
 
-    // Move toward goal
+    // Move
     if (goal) {
       let dx = goal.x - u.x;
       let dy = goal.y - u.y;
@@ -494,12 +497,11 @@ function update(dt) {
       dx /= d;
       dy /= d;
 
-      // Avoidance: push away from nearby friendly units and all buildings
       let avoidX = 0, avoidY = 0;
       const avoidR = u.radius * CONFIG.unitAvoidanceRadius;
       for (const o of state.units) {
         if (o === u || o.hp <= 0) continue;
-        if (o.faction !== u.faction) continue; // don't avoid enemies
+        if (o.faction !== u.faction) continue;
         const od = dist(u, o);
         if (od < avoidR && od > 0) {
           avoidX += (u.x - o.x) / od;
@@ -512,40 +514,32 @@ function update(dt) {
         const od = dist(u, b);
         const minD = u.radius + b.radius + 5;
         if (od < minD && od > 0) {
-          avoidX += (u.x - b.x) / od * 2;
-          avoidY += (u.y - b.y) / od * 2;
+          avoidX += ((u.x - b.x) / od) * 2;
+          avoidY += ((u.y - b.y) / od) * 2;
         }
       }
 
-      const moveX = dx + avoidX * 0.8;
-      const moveY = dy + avoidY * 0.8;
+      const moveX = dx + avoidX * CONFIG.unitAvoidanceStrength;
+      const moveY = dy + avoidY * CONFIG.unitAvoidanceStrength;
       const mLen = Math.sqrt(moveX * moveX + moveY * moveY) || 1;
       u.x += (moveX / mLen) * CONFIG.unitSpeed * dt;
       u.y += (moveY / mLen) * CONFIG.unitSpeed * dt;
 
-      // Clamp to map
       u.x = clamp(u.x, 0, CONFIG.mapSize);
       u.y = clamp(u.y, 0, CONFIG.mapSize);
     }
   }
 
-  // 5. Remove dead units (with explosion already done in killUnit or here)
+  // Explode dead units once
   for (const u of state.units) {
-    if (u.hp <= 0) {
-      // If not already exploded (e.g. killed by attack), explode now
-      // We use a flag to avoid double explosion
-      if (!u._exploded) {
-        u._exploded = true;
-        killUnit(u);
-      }
+    if (u.hp <= 0 && !u._exploded) {
+      u._exploded = true;
+      killUnit(u);
     }
   }
   state.units = state.units.filter(u => u.hp > 0);
 
-  // 6. Remove destroyed buildings
-  // (for now buildings stay with hp <= 0, but we skip them in logic)
-
-  // 7. Check victory/defeat
+  // Victory/defeat
   if (state.enemyCC.hp <= 0) {
     state.gameOver = true;
     state.winner = 'player';
@@ -645,7 +639,6 @@ function render() {
     ctx.fillStyle = hpRatio > 0.5 ? '#66bb6a' : hpRatio > 0.25 ? '#ffa726' : '#ef5350';
     ctx.fillRect(u.x - barW / 2, u.y - u.radius - 10, barW * hpRatio, barH);
 
-    // Decay bar (below unit, only if active)
     if (u.decayActive) {
       const dRatio = clamp(u.decayBar / CONFIG.decayBarMax, 0, 1);
       ctx.fillStyle = 'rgba(0,0,0,0.6)';
@@ -661,9 +654,12 @@ function render() {
   const playerUnits = state.units.filter(u => u.faction === 'player').length;
   const enemyUnits = state.units.filter(u => u.faction === 'enemy').length;
   const totalKills = state.units.reduce((s, u) => s + u.kills, 0);
+  const playerKnown = state.knownTargets.player.size;
+  const enemyKnown = state.knownTargets.enemy.size;
   let line =
     `Energy: ${Math.floor(state.energy)} | Enemy Energy: ${Math.floor(state.enemyEnergy)} | ` +
-    `Units: ${playerUnits} vs ${enemyUnits} | Kills: ${totalKills}`;
+    `Units: ${playerUnits} vs ${enemyUnits} | Kills: ${totalKills} | ` +
+    `Known: ${playerKnown} vs ${enemyKnown}`;
   if (state.gameOver) {
     line += state.winner === 'player' ? ' | *** VICTORY ***' : ' | *** DEFEAT ***';
   }
