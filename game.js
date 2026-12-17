@@ -81,7 +81,7 @@ const state = {
   time: 0,
   resource: 0,
   energy: 0,
-  enemyEnergy: 100,
+  enemyEnergy: 200,
   buildings: [],
   units: [],
   lastSpawn: 0,
