@@ -1,7 +1,8 @@
 // ============================================================
-// AUTO BATTLER - Prototype (Combat Phase 1.1)
-// Fixes: auto-explore (better random target), shared vision
-// with time limit (5s memory), softer avoidance.
+// AUTO BATTLER - Prototype (Combat Phase 1.2)
+// Adds: unit state machine (march -> combat -> explore).
+// Shared vision DISABLED for now (each unit sees only its own
+// vision range). visionMemoryDuration = 2s (for later).
 // ============================================================
 
 const canvas = document.getElementById('gameCanvas');
@@ -53,18 +54,19 @@ const CONFIG = {
   // Combat Phase 1
   unitVisionRange: 250,
   unitAvoidanceRadius: 1.5,
-  unitAvoidanceStrength: 0.4,    // softened from 0.8
+  unitAvoidanceStrength: 0.4,
   healPerKill: 20,
   decayBarMax: 100,
   decayBaseRate: 0.5,
   explosionDamageFactor: 0.3,
   explosionRadiusFactor: 1.5,
   powerLineHp: 50,
-  visionMemoryDuration: 5.0,     // seconds a target stays "known" after last seen
+  visionMemoryDuration: 2.0,
 
   // Auto-explore
   exploreMinDistFromCenter: 300,
   exploreMaxDistFromCenter: 800,
+  centerArrivalRadius: 50,
 
   // Building priority
   buildingPriority: ['barracks', 'factory', 'commandCenter'],
@@ -93,7 +95,7 @@ const state = {
   enemyResource: null,
   powerLinks: [],
   poweredBuildings: new Set(),
-  // shared vision: Map<target, lastSeenTime>
+  // shared vision (kept for debug/optional use; NOT used for targeting now)
   knownTargets: { player: new Map(), enemy: new Map() },
   gameOver: false,
   winner: null,
@@ -153,6 +155,7 @@ function createUnit(x, y, faction) {
     decayBar: CONFIG.decayBarMax,
     decayActive: false,
     exploreTarget: null,
+    phase: 'march',   // 'march' | 'combat' | 'explore'
   };
   state.units.push(u);
   return u;
@@ -245,14 +248,13 @@ function getEnemyTargets(faction) {
   return targets;
 }
 
-// Shared vision with time limit
+// Shared vision (kept for debug HUD; NOT used for targeting right now)
 function updateVision() {
   for (const faction of ['player', 'enemy']) {
     const factionUnits = state.units.filter(u => u.faction === faction && u.hp > 0);
     const targets = getEnemyTargets(faction);
     const known = state.knownTargets[faction];
 
-    // Mark all currently visible targets with current time
     for (const u of factionUnits) {
       for (const t of targets) {
         if (dist(u, t) <= CONFIG.unitVisionRange) {
@@ -261,7 +263,6 @@ function updateVision() {
       }
     }
 
-    // Remove targets that haven't been seen for too long, or are dead
     for (const [ref, lastSeen] of Array.from(known.entries())) {
       if (state.time - lastSeen > CONFIG.visionMemoryDuration) {
         known.delete(ref);
@@ -270,38 +271,33 @@ function updateVision() {
       if (ref.hp !== undefined && ref.hp <= 0) {
         known.delete(ref);
       }
-      if (ref.hp !== undefined && ref.maxHp === undefined) {
-        // link (no maxHp on link? we set hp/maxHp on links too, so this is fallback)
-      }
     }
   }
 }
 
-// Find best target for a unit
+// Find best target for a unit — based ONLY on its own vision range
 function findTargetForUnit(unit) {
   const faction = unit.faction;
-  const known = state.knownTargets[faction];
 
-  // 1. Enemy unit in known set (closest)
+  // 1. Enemy unit in vision range (closest)
   let bestUnit = null, bestUnitDist = Infinity;
   for (const o of state.units) {
     if (o.hp <= 0 || o.faction === faction) continue;
-    if (!known.has(o)) continue;
     const d = dist(unit, o);
-    if (d < bestUnitDist) {
+    if (d <= CONFIG.unitVisionRange && d < bestUnitDist) {
       bestUnitDist = d;
       bestUnit = o;
     }
   }
   if (bestUnit) return { kind: 'unit', ref: bestUnit, dist: bestUnitDist };
 
-  // 2. Power links (closest known)
+  // 2. Power links in vision range (closest)
   let bestLink = null, bestLinkDist = Infinity;
   for (const link of state.powerLinks) {
-    if (!known.has(link)) continue;
+    if (!isEnemyFaction(faction, link.a.faction) && !isEnemyFaction(faction, link.b.faction)) continue;
     const mid = midpoint(link.a, link.b);
     const d = dist(unit, mid);
-    if (d < bestLinkDist) {
+    if (d <= CONFIG.unitVisionRange && d < bestLinkDist) {
       bestLinkDist = d;
       bestLink = link;
     }
@@ -311,16 +307,15 @@ function findTargetForUnit(unit) {
     return { kind: 'link', ref: bestLink, x: mid.x, y: mid.y, dist: bestLinkDist };
   }
 
-  // 3. Buildings by priority
+  // 3. Buildings by priority, within vision range
   for (const priorityType of CONFIG.buildingPriority) {
     let bestB = null, bestBDist = Infinity;
     for (const b of state.buildings) {
       if (b.type !== priorityType) continue;
       if (b.hp <= 0) continue;
       if (b.faction === faction) continue;
-      if (!known.has(b)) continue;
       const d = dist(unit, b);
-      if (d < bestBDist) {
+      if (d <= CONFIG.unitVisionRange && d < bestBDist) {
         bestBDist = d;
         bestB = b;
       }
@@ -432,102 +427,68 @@ function update(dt) {
       }
     }
 
+    // Per-unit target (own vision only)
     const targetInfo = findTargetForUnit(u);
-    let goal = null;
-    let targetRef = null;
-    let targetKind = null;
 
+    // --- State machine ---
     if (targetInfo) {
-      targetKind = targetInfo.kind;
-      targetRef = targetInfo.ref;
-      if (targetInfo.kind === 'link') {
-        goal = { x: targetInfo.x, y: targetInfo.y };
-      } else {
-        goal = targetInfo.ref;
-      }
+      // Enemy detected -> combat
+      u.phase = 'combat';
+      u.target = targetInfo.ref;
     } else {
-      // No known target -> move to center, then auto-explore
-      const dToCenter = dist(u, CONFIG.centerPoint);
-      if (dToCenter > 50) {
-        goal = CONFIG.centerPoint;
-      } else {
-        if (!u.exploreTarget || dist(u, u.exploreTarget) < 20) {
-          u.exploreTarget = pickExploreTarget();
+      if (u.phase === 'combat') {
+        // Lost target -> go explore
+        u.phase = 'explore';
+        u.target = null;
+      } else if (u.phase === 'march') {
+        // Reached center? -> explore
+        const dToCenter = dist(u, CONFIG.centerPoint);
+        if (dToCenter <= CONFIG.centerArrivalRadius) {
+          u.phase = 'explore';
+          u.exploreTarget = null;
         }
-        goal = u.exploreTarget;
       }
     }
 
-    // Attack or move
-    if (targetRef && targetKind !== 'link') {
-      const tDist = dist(u, targetRef);
-      const attackDist = CONFIG.unitAttackRange + (targetRef.radius || 0);
+    // --- Execute current phase ---
+    if (u.phase === 'combat' && targetInfo) {
+      const targetRef = targetInfo.ref;
+      const isLink = targetInfo.kind === 'link';
+      const goal = isLink ? { x: targetInfo.x, y: targetInfo.y } : targetRef;
+      const tDist = dist(u, goal);
+      const attackDist = CONFIG.unitAttackRange + (isLink ? 5 : (targetRef.radius || 0));
+
       if (tDist <= attackDist) {
         u.attackCooldown -= dt;
         if (u.attackCooldown <= 0) {
           targetRef.hp -= u.damage;
           u.attackCooldown = CONFIG.unitAttackCooldown;
-          if (targetRef.hp <= 0 && targetKind === 'unit') {
-            growUnit(u);
-          }
-        }
-        continue;
-      }
-    } else if (targetRef && targetKind === 'link') {
-      const tDist = dist(u, goal);
-      if (tDist <= CONFIG.unitAttackRange + 5) {
-        u.attackCooldown -= dt;
-        if (u.attackCooldown <= 0) {
-          targetRef.hp -= u.damage;
-          u.attackCooldown = CONFIG.unitAttackCooldown;
           if (targetRef.hp <= 0) {
-            const idx = state.powerLinks.indexOf(targetRef);
-            if (idx >= 0) state.powerLinks.splice(idx, 1);
+            if (targetInfo.kind === 'unit') growUnit(u);
+            if (isLink) {
+              const idx = state.powerLinks.indexOf(targetRef);
+              if (idx >= 0) state.powerLinks.splice(idx, 1);
+            }
           }
         }
         continue;
       }
+
+      // Move toward target (with avoidance)
+      moveUnitToward(u, goal, dt);
+      continue;
     }
 
-    // Move
-    if (goal) {
-      let dx = goal.x - u.x;
-      let dy = goal.y - u.y;
-      const d = Math.sqrt(dx * dx + dy * dy) || 1;
-      dx /= d;
-      dy /= d;
-
-      let avoidX = 0, avoidY = 0;
-      const avoidR = u.radius * CONFIG.unitAvoidanceRadius;
-      for (const o of state.units) {
-        if (o === u || o.hp <= 0) continue;
-        if (o.faction !== u.faction) continue;
-        const od = dist(u, o);
-        if (od < avoidR && od > 0) {
-          avoidX += (u.x - o.x) / od;
-          avoidY += (u.y - o.y) / od;
-        }
-      }
-      for (const b of state.buildings) {
-        if (b.type === 'resource') continue;
-        if (b.hp <= 0) continue;
-        const od = dist(u, b);
-        const minD = u.radius + b.radius + 5;
-        if (od < minD && od > 0) {
-          avoidX += ((u.x - b.x) / od) * 2;
-          avoidY += ((u.y - b.y) / od) * 2;
-        }
-      }
-
-      const moveX = dx + avoidX * CONFIG.unitAvoidanceStrength;
-      const moveY = dy + avoidY * CONFIG.unitAvoidanceStrength;
-      const mLen = Math.sqrt(moveX * moveX + moveY * moveY) || 1;
-      u.x += (moveX / mLen) * CONFIG.unitSpeed * dt;
-      u.y += (moveY / mLen) * CONFIG.unitSpeed * dt;
-
-      u.x = clamp(u.x, 0, CONFIG.mapSize);
-      u.y = clamp(u.y, 0, CONFIG.mapSize);
+    if (u.phase === 'march') {
+      moveUnitToward(u, CONFIG.centerPoint, dt);
+      continue;
     }
+
+    // phase === 'explore'
+    if (!u.exploreTarget || dist(u, u.exploreTarget) < 20) {
+      u.exploreTarget = pickExploreTarget();
+    }
+    moveUnitToward(u, u.exploreTarget, dt);
   }
 
   // Explode dead units once
@@ -547,6 +508,46 @@ function update(dt) {
     state.gameOver = true;
     state.winner = 'enemy';
   }
+}
+
+// Move a unit toward a goal with avoidance
+function moveUnitToward(u, goal, dt) {
+  let dx = goal.x - u.x;
+  let dy = goal.y - u.y;
+  const d = Math.sqrt(dx * dx + dy * dy) || 1;
+  dx /= d;
+  dy /= d;
+
+  let avoidX = 0, avoidY = 0;
+  const avoidR = u.radius * CONFIG.unitAvoidanceRadius;
+  for (const o of state.units) {
+    if (o === u || o.hp <= 0) continue;
+    if (o.faction !== u.faction) continue;
+    const od = dist(u, o);
+    if (od < avoidR && od > 0) {
+      avoidX += (u.x - o.x) / od;
+      avoidY += (u.y - o.y) / od;
+    }
+  }
+  for (const b of state.buildings) {
+    if (b.type === 'resource') continue;
+    if (b.hp <= 0) continue;
+    const od = dist(u, b);
+    const minD = u.radius + b.radius + 5;
+    if (od < minD && od > 0) {
+      avoidX += ((u.x - b.x) / od) * 2;
+      avoidY += ((u.y - b.y) / od) * 2;
+    }
+  }
+
+  const moveX = dx + avoidX * CONFIG.unitAvoidanceStrength;
+  const moveY = dy + avoidY * CONFIG.unitAvoidanceStrength;
+  const mLen = Math.sqrt(moveX * moveX + moveY * moveY) || 1;
+  u.x += (moveX / mLen) * CONFIG.unitSpeed * dt;
+  u.y += (moveY / mLen) * CONFIG.unitSpeed * dt;
+
+  u.x = clamp(u.x, 0, CONFIG.mapSize);
+  u.y = clamp(u.y, 0, CONFIG.mapSize);
 }
 
 // ---------- Rendering ----------
@@ -630,6 +631,19 @@ function render() {
     ctx.beginPath();
     ctx.arc(u.x, u.y, u.radius, 0, Math.PI * 2);
     ctx.fill();
+
+    // Phase indicator (tiny dot above unit): combat = red, explore = yellow, march = none
+    if (u.phase === 'combat') {
+      ctx.fillStyle = '#ff5252';
+      ctx.beginPath();
+      ctx.arc(u.x + u.radius + 4, u.y - u.radius - 4, 3, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (u.phase === 'explore') {
+      ctx.fillStyle = '#ffeb3b';
+      ctx.beginPath();
+      ctx.arc(u.x + u.radius + 4, u.y - u.radius - 4, 3, 0, Math.PI * 2);
+      ctx.fill();
+    }
 
     const barW = u.radius * 2;
     const barH = 4;
